@@ -50,6 +50,17 @@ curl -fsS -X POST http://127.0.0.1:18369/auth/login \
 | 建立库存与查放料顺序 | `POST /rolls`、`GET /rolls/{code}` |
 | 请求损耗估算 | `POST /cut-estimates`（请求体含 `window_code`、`window_revision`、`roll_code`），用 `GET /jobs/{id}` 读取 `result.sheet_id` |
 | 查草案、签发、撤销及核销 | `GET /cut-sheets/{id}`、`POST /cut-sheets/{id}/issue`、`POST /cut-sheets/{id}/void`、`POST /cut-sheets/{id}/complete` |
+| 提交批次配卷 | `POST /allocation-batches`（请求体含 `idempotency_key` 和 `windows`），只规划不占卷 |
+| 确认批次、按剩余卷料重排 | `POST /allocation-batches/{id}/confirm`（请求体含独立的 `idempotency_key`），整批签发或整批退回 |
+| 查批次每扇窗的用卷与裁法 | `GET /allocation-batches/{id}`，`plan` 与 `cut_sheets` 逐窗列出 `roll_code` 和 `cut_method` |
+
+## 批次配卷口径
+
+- 同批橱窗一起配卷，每扇窗在排法里只用一卷。直裁、转裁和拼缝由 `fit_geometry` 枚举为各自独立的合规裁法，每种裁法单独估算裁耗；纹向或幅宽不合规、以及裁耗模型估不出的裁法不参与配卷。
+- 能凑齐整批的排法里，先比预留总长（几何进给加预测裁耗），总长相同再比用卷数，仍相同按稳定签名取唯一解。求解是纯函数 `domain/batch_planner.py`，不触碰数据库。
+- 提交（`POST /allocation-batches`）只落 `planned` 草案，不占任何卷料；确认才是唯一的签退决策点。确认在一个事务内取批次咨询锁，重读窗格版次并按当前剩余卷料重新规划，凑不齐就把整批置为 `rejected`，一张裁切单也不签发、不预留。
+- 确认用独立的 `idempotency_key` 去重：重试返回同一批次结果，不会重复占卷。批次确认串行化，两批同时确认时后办者基于先办者留下的卷料重排。同一窗格已有签发单时，新批次在确认阶段整批退回，避免重复占卷。
+- 签发成功后每扇窗生成一张带 `batch_id` 的已签发裁切单；`GET /allocation-batches/{id}` 的 `plan`（提交时快照）与 `cut_sheets`（实际签发单）都能看到每扇窗签下的卷料与裁法（`direct-straight`、`rotated-straight`、`direct-seam`、`rotated-seam`）。
 
 Compose 支持 `GATEWAY_PORT`、`BACKEND_PORT`、`DB_PORT`、`DB_PASSWORD`、`JWT_SECRET`、`SEED_DEMO` 和三个 `DEMO_*_PASSWORD`。本地调试可安装 `backend/requirements.txt`，设置可访问的 `DATABASE_URL`、`REDIS_URL`、`JWT_SECRET`，从 `backend/` 启动 `uvicorn main:app` 和 `python -m core.queue_worker`。正常停服执行 `docker compose down` 保留数据库卷。
 
@@ -62,4 +73,4 @@ Compose 支持 `GATEWAY_PORT`、`BACKEND_PORT`、`DB_PORT`、`DB_PASSWORD`、`JW
 
 ## 目录与许可
 
-`backend/domain/` 有窗格净空、卷料余量、幅宽校核、损耗模型、签发和核销代码。`backend/migrations/` 保存领域表约束。纹向、卷纹和单据状态枚举位于 `domain/vocabulary.py` 以及 `010_windows.sql`、`020_rolls.sql`、`030_cut_sheets.sql`。许可为 MIT，见 [LICENSE](LICENSE)。
+`backend/domain/` 有窗格净空、卷料余量、幅宽校核、损耗模型、签发和核销代码；`batch_planner.py` 是无 IO 的批次择优求解器，`batch_service.py` 负责批次提交、按剩余卷料重排确认和幂等占卷。`backend/migrations/` 保存领域表约束（批次表见 `050_allocation_batches.sql` 与 `051_batch_planning_note.sql`）。纹向、卷纹和单据状态枚举位于 `domain/vocabulary.py` 以及 `010_windows.sql`、`020_rolls.sql`、`030_cut_sheets.sql`。许可为 MIT，见 [LICENSE](LICENSE)。
